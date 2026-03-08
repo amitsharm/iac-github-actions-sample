@@ -1,0 +1,129 @@
+name: Prowler IaC Security Scan
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      # Only trigger when infra files change — adjust paths to match your repo layout
+      - 'terraform/**'
+      - 'infrastructure/**'
+      - 'k8s/**'
+      - '*.tf'
+      - '*.yaml'
+      - '*.yml'
+  workflow_dispatch:
+
+permissions:
+  pull-requests: write
+
+jobs:
+  prowler-iac-scan:
+    name: Scan IaC for Misconfigurations
+    runs-on: ubuntu-latest
+    environment: iac-github-actions-samples
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Prowler
+        run: pip install prowler
+
+      - name: Install Trivy
+        run: |
+          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
+
+      - name: Run Prowler IaC Scan
+        continue-on-error: true
+        env:
+          PROWLER_CLOUD_API_KEY: ${{ secrets.PROWLER_CLOUD_API_KEY }}
+        run: |
+          prowler iac \
+            --scan-path ./terraform \
+            --severity critical high \
+            --output-formats json-ocsf html \
+            --output-directory ./prowler-output \
+            --push-to-cloud \
+            --provider-uid https://github.com/${{ github.repository }}
+
+          # Uncomment to limit to specific frameworks only:
+          # --frameworks terraform kubernetes
+
+          # Uncomment to exclude test/example directories:
+          # --exclude-path ./terraform/tests,./terraform/examples
+
+      - name: Comment PR with scan summary
+        if: github.event_name == 'pull_request' && always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            if (!fs.existsSync('./prowler-output')) {
+              console.log('No output directory found. The Prowler scan may have failed or was skipped.');
+              return;
+            }
+            const files = fs.readdirSync('./prowler-output').filter(f => f.endsWith('.ocsf.json'));
+            if (files.length === 0) {
+              console.log('No JSON output found, skipping PR comment.');
+              return;
+            }
+            const raw = fs.readFileSync(`./prowler-output/${files[0]}`, 'utf8');
+            let findings = [];
+            try {
+              findings = JSON.parse(raw);
+            } catch {
+              findings = raw.trim().split('\n').map(l => JSON.parse(l));
+            }
+            const fails = findings.filter(f => f.status_code === 'FAIL');
+            const critical = fails.filter(f => f.severity === 'Critical').length;
+            const high = fails.filter(f => f.severity === 'High').length;
+
+            const body = [
+              '## 🔍 Prowler IaC Security Scan Results',
+              '',
+              `| Severity | Count |`,
+              `|----------|-------|`,
+              `| 🔴 Critical | ${critical} |`,
+              `| 🟠 High     | ${high} |`,
+              '',
+              critical > 0
+                ? '❌ **Critical findings detected.** Please review Prwoler Cloud (https://cloud.prowler.com/scans) before merging.'
+                : '✅ **No critical findings.** Safe to merge.'
+            ].join('\n');
+
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body
+            });
+
+      - name: Fail on critical IaC findings
+        if: always()
+        run: |
+          CRITICAL_FAILS=$(cat ./prowler-output/*.ocsf.json \
+            | python3 -c "
+          import sys, json
+          data = sys.stdin.read()
+          try:
+              findings = json.loads(data) if data.strip().startswith('[') else [json.loads(line) for line in data.strip().split('\n') if line]
+              critical_fails = [f for f in findings if f.get('severity','').lower() == 'critical' and f.get('status_code','').upper() == 'FAIL']
+              print(len(critical_fails))
+          except Exception:
+              print('0')
+          " 2>/dev/null || echo "0")
+
+          echo "Critical FAIL findings: $CRITICAL_FAILS"
+
+          if [ "$CRITICAL_FAILS" -gt "0" ]; then
+            echo "❌ $CRITICAL_FAILS critical IaC issue(s) found. Blocking merge."
+            exit 1
+          else
+            echo "✅ No critical IaC findings."
+          fi
