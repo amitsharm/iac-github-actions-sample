@@ -159,3 +159,4 @@ critical_fails = [f for f in findings
 ## Sample Terraform
 
 The `terraform/aws/` directory contains intentionally misconfigured AWS resources (S3 buckets without encryption, public access, missing logging, etc.) for testing purposes. **Do not deploy these resources in a real environment.**
+
